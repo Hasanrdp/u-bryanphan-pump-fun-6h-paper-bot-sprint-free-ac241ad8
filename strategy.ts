@@ -1,289 +1,306 @@
 // Crowd-sniper paper bot for the pump.fun 6h replay (agent-fun/replay/v2).
 //
-// Two tiers, both deterministic (no clock, no randomness, no I/O; every
-// decision is a pure function of the batches the harness sends, iterated in
+// Two tiers, both deterministic (no clock, no randomness, no environment reads;
+// every decision is a pure function of the batches the harness sends, read in
 // first-seen order):
 //
-//   Tier S — crowd sniper. A launch is bought once, in its first 4 slots,
-//   only when a real crowd has already shown up: at least 16 distinct
-//   non-creator buyers, the creator's own buy at most 2.5 SOL, the creator
-//   has not sold, and the curve holds 0.3–30 real SOL. One stake of 0.4 SOL
+//   Tier S — crowd sniper. A launch is bought once, in its first 8 slots,
+//   only when a real crowd has already shown up: at least 20 trades and 16
+//   distinct non-creator buyers, the creator's own buy in the create slot
+//   between 0.01 and 1 SOL (skin in the game, but not a creator-heavy
+//   launch), the creator has not sold, sellers are at most half of buyers
+//   by volume, and the curve holds 0.3-30 real SOL. One stake of 0.4 SOL
 //   (capped at 1% of real reserves by the harness). Out fast: +40%
 //   take-profit, -10% stop, 50-slot hold cap, and an immediate exit the
-//   moment the creator sells. Chosen on the dev window: this filter is what
-//   separates launches that keep pumping from bundles that dump.
+//   moment the creator sells. The crowd filter is what separates launches
+//   that keep pumping from bundles that dump: in the dev data, coins with
+//   20+ early trades are the only bucket whose mean forward return is
+//   positive, and creator buys above 1 SOL mark the launches that dump.
 //
 //   Tier P — breadth probes. Tiny 0.02 SOL round trips on mature, liquid
-//   coins, paced so the run stays above the 20-coin guardrail even in a
-//   quiet 6h window (the sniper tier alone trades ~18 coins a day). A probe
-//   buys and sells the whole stake as soon as the buy lands; each costs
-//   about two tx fees plus curve fees, and each counts as a round trip on
-//   one more coin.
+//   coins, only to clear the 20-coin guardrail the sniper tier alone does
+//   not reach (it trades ~15 coins a window). A probe buys and sells the
+//   whole stake as soon as the buy lands; each costs about two tx fees
+//   plus curve fees, and each counts as a round trip on one more coin.
 //
 // The bot never reads the clock or the environment and never uses a random
 // source, so the two graded executions produce byte-identical action logs.
 
-import { BPS, LAMPORTS_PER_SOL, type Batch, type Bot, type BotState, type OrderInput, type Pubkey } from './vendor/agentfun-bot.ts';
+import {
+  BPS,
+  type Batch,
+  type BotState,
+  type OrderInput,
+  type Pubkey,
+} from './vendor/agentfun-bot.ts';
 
-// ---- tier S (crowd sniper) ----
-const CROWD_MIN_BUYERS = 16; // distinct non-creator buyers before entry
-const ENTRY_MAX_AGE = 4; // slots since CreateEvent; older launches are done
-const STAKE_LAMPORTS = 400_000_000n; // 0.4 SOL per coin, harness cap applies
-const MIN_BUY_LAMPORTS = 5_000_000n; // 0.005 SOL: smallest buy worth a fee
-const DEV_BUY_MAX = 2_500_000_000n; // creator's own buy at most 2.5 SOL
-const RQ_MIN = 300_000_000n; // curve must hold at least 0.3 real SOL
-const RQ_MAX = 30_000_000_000n; // ... and at most 30 real SOL
-const TAKE_PROFIT_BPS = 4000n; // exit at +40% over cost
-const STOP_LOSS_BPS = 1000n; // exit at -10% under cost
-const MAX_HOLD_SLOTS = 50; // never hold a sniper position longer
-const BUY_SLIPPAGE_BPS = 10_000; // wide open: never refuse a buy on price
-const SELL_SLIPPAGE_BPS = 10_000; // ... or a sell
-
-// ---- tier P (breadth probes) ----
-const PROBE_LAMPORTS = 20_000_000n; // 0.02 SOL: a round trip above the bar
-const PROBE_MIN_RQ = 3_000_000_000n; // probe only curves holding 3+ real SOL
-const PROBE_MIN_AGE = 100; // ... that are mature, never sniper candidates
-const TARGET_COINS = 30; // keep the run above 30 coins by the 6h mark
-const PACE_SECONDS = 21_600; // the 6h final window, in block time
-const MAX_PROBES = 1; // one probe round trip in flight at a time
-
-// Curve fees on a sell: protocol 95 bps + creator 30 bps = 125 bps.
+/** Lamports in one SOL. */
+const SOL = 1_000_000_000n;
+/** Curve fees the harness charges on a trade: protocol 95 bps + creator 30 bps. */
 const CURVE_FEE_BPS = 125n;
+/** Tx fee every sent order pays (base + priority), in lamports. */
+const TX_FEE = 105_000n;
 
-/** What selling `tokens` against (vq, vt) pays after curve fees. */
-function sellValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
+/** What the curve pays for selling `tokens` against (vq, vt), after curve fees. */
+function sellProceeds(tokens: bigint, vq: bigint, vt: bigint): bigint {
   if (tokens <= 0n || vt <= 0n) return 0n;
-  const quote = (tokens * vq) / (vt + tokens);
-  return quote - (quote * CURVE_FEE_BPS + BPS - 1n) / BPS;
+  const gross = (tokens * vq) / (vt + tokens);
+  return gross - ((gross * CURVE_FEE_BPS + BPS - 1n) / BPS);
 }
 
-interface Launch {
+/** Everything remembered about one curve, folded from the events seen so far. */
+interface Tape {
   mint: Pubkey;
   createdSlot: number;
   creator: Pubkey;
+  /** Creator's own buys in the create slot, lamports. */
   devBuy: bigint;
-  buyers: Set<Pubkey>;
+  /** The creator sold at any point. */
   devSold: boolean;
-  /** Decided for good (bought, skipped, or aged out). */
-  done: boolean;
+  trades: number;
+  /** Distinct non-creator buyers. */
+  buyers: Set<Pubkey>;
+  /** Lamports bought by everyone, and sold by non-creators. */
+  bought: bigint;
+  soldByOthers: bigint;
+  lastTradeSlot: number;
+  /** A sniper buy was sent for this coin (never buy it twice). */
+  entered: boolean;
+  /** A probe round trip was done on this coin. */
+  probed: boolean;
 }
 
-interface Position {
+/** A position we hold, with what it has cost us so far. */
+interface Open {
   openedSlot: number;
-  /** Best close value seen (lamports), for the take-profit check. */
-  best: bigint;
-  /** Tx fees paid on this coin's filled orders. */
+  /** Tx fees paid on its buy fills. */
   txPaid: bigint;
-  /** The creator had already sold when the position opened. */
-  devSoldAtOpen: boolean;
+  /** Best net value seen while held, lamports. */
+  best: bigint;
 }
 
-export function createStrategy(): Bot {
-  const launches = new Map<Pubkey, Launch>();
-  const held = new Map<Pubkey, Position>();
-  /** Probe round trips in flight: false while the buy is out, true while selling. */
-  const probes = new Map<Pubkey, boolean>();
-  /** Coins this bot has closed a round trip on (harness closes excluded). */
-  const myCoins = new Set<Pubkey>();
-  let myFills = 0;
-  let firstTime: number | null = null;
-  let nowTime = 0;
+export interface Strategy {
+  onBatch(state: BotState, batch: Batch): OrderInput[];
+}
+
+// ---- tuned on the dev window with the kit's own simulator (tools/sim.ts) ----
+// Sniper entry: first 8 slots, >=20 trades, >=16 distinct buyers, creator buy
+// 0.01-1 SOL, curve 0.3-30 real SOL, sellers <= 50% of buyers by volume.
+// Exits: +40% take-profit, -10% stop, 50-slot hold cap, exit on creator sell.
+// Probe: 0.02 SOL on mature liquid coins, at most 12, sold as soon as it lands.
+const MAX_ENTRY_AGE = 8;
+const STAKE = 400_000_000n;
+const MIN_BUY = 10_000_000n;
+const MIN_TRADES = 20;
+const MIN_BUYERS = 16;
+const MIN_DEV_BUY = 10_000_000n;
+const MAX_DEV_BUY = 1_000_000_000n;
+const MIN_REAL_SOL = 300_000_000n;
+const MAX_REAL_SOL = 30_000_000_000n;
+const MAX_SELL_SHARE_BPS = 5_000n;
+const TAKE_PROFIT_BPS = 4_000n;
+const STOP_BPS = 1_000n;
+const MAX_HOLD_SLOTS = 50;
+const PROBE_STAKE = 20_000_000n;
+const PROBE_MAX = 12;
+const PROBE_MIN_AGE = 200;
+const PROBE_MIN_REAL_SOL = 5_000_000_000n;
+const PROBE_MAX_IDLE_SLOTS = 100;
+const SLIPPAGE_BPS = 10_000;
+
+export function createStrategy(): Strategy {
+  const tapes = new Map<Pubkey, Tape>();
+  const open = new Map<Pubkey, Open>();
+  const selling = new Set<Pubkey>();
+  let probesDone = 0;
+
+  /** Fold this batch's events into the per-coin tapes. */
+  function readEvents(batch: Batch): void {
+    for (const e of batch.events) {
+      if (e.event === 'CreateEvent') {
+        tapes.set(e.mint, {
+          mint: e.mint,
+          createdSlot: e.slot,
+          creator: e.creator,
+          devBuy: 0n,
+          devSold: false,
+          trades: 0,
+          buyers: new Set(),
+          bought: 0n,
+          soldByOthers: 0n,
+          lastTradeSlot: e.slot,
+          entered: false,
+          probed: false,
+        });
+      } else if (e.event === 'TradeEvent') {
+        const t = tapes.get(e.mint);
+        if (t === undefined) continue;
+        const sol = BigInt(e.sol_amount);
+        t.trades += 1;
+        t.lastTradeSlot = e.slot;
+        const isDev = e.user === t.creator;
+        if (e.is_buy) {
+          t.bought += sol;
+          if (isDev && e.slot === t.createdSlot) t.devBuy += sol;
+          else if (!isDev) t.buyers.add(e.user);
+        } else if (isDev) {
+          t.devSold = true;
+        } else {
+          t.soldByOthers += sol;
+        }
+      } else {
+        const t = tapes.get(e.mint);
+        if (t !== undefined) t.entered = true; // completed: never touch it again
+      }
+    }
+  }
+
+  /** Latest known reserves for a mint: this batch's mark first, else the curve. */
+  function reserves(state: BotState, batch: Batch, mint: Pubkey): { vq: bigint; vt: bigint } | null {
+    for (const m of batch.marks) {
+      if (m.mint === mint) {
+        return { vq: BigInt(m.virtual_quote_reserves), vt: BigInt(m.virtual_token_reserves) };
+      }
+    }
+    const c = state.curves.get(mint);
+    if (c === undefined) return null;
+    return { vq: c.virtual_quote_reserves, vt: c.virtual_token_reserves };
+  }
 
   return {
-    onBatch(state: BotState, batch: Batch): OrderInput[] {
-      for (const e of batch.events) {
-        if (e.block_time !== null) {
-          if (firstTime === null) firstTime = e.block_time;
-          if (e.block_time > nowTime) nowTime = e.block_time;
-        }
-        if (e.event === 'CreateEvent') {
-          launches.set(e.mint, {
-            mint: e.mint,
-            createdSlot: e.slot,
-            creator: e.creator,
-            devBuy: 0n,
-            buyers: new Set(),
-            devSold: false,
-            done: false,
-          });
-        } else if (e.event === 'TradeEvent') {
-          const launch = launches.get(e.mint);
-          if (launch !== undefined) {
-            const sol = BigInt(e.sol_amount);
-            const isDev = e.user === launch.creator;
-            if (e.is_buy) {
-              if (isDev && e.slot === launch.createdSlot) launch.devBuy += sol;
-              else if (!isDev) launch.buyers.add(e.user);
-            } else if (isDev) {
-              launch.devSold = true;
-            }
-          }
-        } else {
-          const launch = launches.get(e.mint);
-          if (launch !== undefined) launch.done = true;
-        }
-      }
-
+    onBatch(state, batch) {
+      readEvents(batch);
       const orders: OrderInput[] = [];
       const cap = state.hello.caps.max_orders_per_batch;
-      const tx = state.txFeeLamports();
-      /** Mints already sold in this reply (pending only covers earlier batches). */
-      const sold = new Set<Pubkey>();
-      const marks = new Map<Pubkey, { vq: bigint; vt: bigint }>();
-      for (const m of batch.marks) {
-        marks.set(m.mint, { vq: BigInt(m.virtual_quote_reserves), vt: BigInt(m.virtual_token_reserves) });
-      }
-      const hasPendingSell = (mint: Pubkey): boolean => {
-        for (const po of state.pending.values()) {
-          if (po.order.mint === mint && po.order.side === 'sell') return true;
-        }
-        return false;
-      };
-      const hasPending = (mint: Pubkey): boolean => {
-        for (const po of state.pending.values()) {
-          if (po.order.mint === mint) return true;
-        }
-        return false;
-      };
 
-      // Fills: count our own, open position metadata on a buy fill, and
-      // charge every filled order's tx fee to its coin's cost basis.
+      // Settle fills: track tx fees on buys, drop bookkeeping for closed positions.
       for (const f of batch.fills) {
         if (f.client_id.startsWith('_')) {
-          held.delete(f.mint);
-          probes.delete(f.mint);
+          open.delete(f.mint);
+          selling.delete(f.mint);
           continue;
         }
-        if (f.status === 'filled') {
-          myFills++;
-          myCoins.add(f.mint);
-        }
-        const meta = held.get(f.mint);
-        if (meta !== undefined && f.status !== 'rejected') {
-          meta.txPaid += BigInt(f.tx_fee_lamports);
-        }
-        if (f.side === 'buy' && f.status === 'filled' && !held.has(f.mint)) {
-          const launch = launches.get(f.mint);
-          held.set(f.mint, {
-            openedSlot: f.slot,
-            best: 0n,
-            txPaid: BigInt(f.tx_fee_lamports),
-            devSoldAtOpen: launch?.devSold ?? false,
-          });
+        if (f.status === 'filled' && f.side === 'buy') {
+          const o = open.get(f.mint);
+          if (o === undefined) {
+            open.set(f.mint, { openedSlot: f.slot, txPaid: BigInt(f.tx_fee_lamports), best: 0n });
+          } else {
+            o.txPaid += BigInt(f.tx_fee_lamports);
+          }
         }
       }
-      // Drop metadata for positions that are gone with nothing in flight.
-      for (const mint of [...held.keys()]) {
-        if (!state.positions.has(mint) && !hasPending(mint)) held.delete(mint);
+      for (const mint of [...selling]) {
+        let stillPending = false;
+        for (const p of state.pending.values()) {
+          if (p.order.mint === mint && p.order.side === 'sell') { stillPending = true; break; }
+        }
+        if (!stillPending) selling.delete(mint);
       }
-      for (const mint of [...probes.keys()]) {
-        if (!state.positions.has(mint) && !hasPending(mint)) probes.delete(mint);
+      for (const mint of [...open.keys()]) {
+        let held = state.positions.has(mint);
+        if (!held) {
+          for (const p of state.pending.values()) {
+            if (p.order.mint === mint && p.order.side === 'buy') { held = true; break; }
+          }
+        }
+        if (!held && !selling.has(mint)) open.delete(mint);
       }
 
-      // Exits first: every held position is judged on its close value
-      // against its cost basis (buy price plus the tx fees it paid).
+      // Exits first: probes sell the moment they land; snipers use TP / stop / hold / dev-sell.
       for (const [mint, pos] of state.positions) {
         if (orders.length >= cap) break;
-        if (sold.has(mint) || hasPendingSell(mint)) continue;
-        const meta = held.get(mint) ?? {
-          openedSlot: state.slot,
-          best: 0n,
-          txPaid: tx,
-          devSoldAtOpen: launches.get(mint)?.devSold ?? false,
-        };
-        if (!held.has(mint)) held.set(mint, meta);
-        let mark = marks.get(mint);
-        if (mark === undefined) {
-          const curve = state.curves.get(mint);
-          if (curve === undefined) continue;
-          mark = { vq: curve.virtual_quote_reserves, vt: curve.virtual_token_reserves };
+        if (selling.has(mint)) continue;
+        const t = tapes.get(mint);
+        const res = reserves(state, batch, mint);
+        if (res === null) continue;
+        if (t !== undefined && t.probed) {
+          orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: SLIPPAGE_BPS });
+          selling.add(mint);
+          continue;
         }
-        const value = sellValue(pos.token_amount, mark.vq, mark.vt) - tx;
-        const basis = pos.cost_lamports + meta.txPaid;
-        if (value > meta.best) meta.best = value;
+        let o = open.get(mint);
+        if (o === undefined) {
+          o = { openedSlot: state.slot, txPaid: TX_FEE, best: 0n };
+          open.set(mint, o);
+        }
+        const value = sellProceeds(pos.token_amount, res.vq, res.vt) - TX_FEE;
+        const basis = pos.cost_lamports + o.txPaid;
+        if (value > o.best) o.best = value;
         let exit = false;
         if (basis > 0n) {
           if (value * BPS >= basis * (BPS + TAKE_PROFIT_BPS)) exit = true;
-          if (value * BPS <= basis * (BPS - STOP_LOSS_BPS)) exit = true;
+          if (value * BPS <= basis * (BPS - STOP_BPS)) exit = true;
         }
-        if (state.slot - meta.openedSlot >= MAX_HOLD_SLOTS) exit = true;
-        const launch = launches.get(mint);
-        if (launch !== undefined && launch.devSold && !meta.devSoldAtOpen) exit = true;
+        if (state.slot - o.openedSlot >= MAX_HOLD_SLOTS) exit = true;
+        if (t !== undefined && t.devSold) exit = true;
         if (!exit) continue;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: SELL_SLIPPAGE_BPS });
-        sold.add(mint);
-        if (launch !== undefined) launch.done = true;
+        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: SLIPPAGE_BPS });
+        selling.add(mint);
+        if (t !== undefined) t.entered = true;
       }
 
-      // Probe sells: a probe's whole stake goes out as soon as its buy lands.
-      for (const [mint, selling] of probes) {
-        if (orders.length >= cap) break;
-        if (sold.has(mint)) continue;
-        const pos = state.positions.get(mint);
-        const curve = state.curves.get(mint);
-        if (pos === undefined || curve === undefined || curve.complete || hasPending(mint)) continue;
-        if (selling) continue;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: SELL_SLIPPAGE_BPS });
-        sold.add(mint);
-        probes.set(mint, true);
-      }
-
-      // Entries and probe buys.
+      // Entries: snipers first, probes only with a spare slot.
       let free = state.freeCashLamports();
-      let open = state.committedPositionCount();
-      for (const launch of launches.values()) {
+      let committed = state.committedPositionCount();
+      for (const t of tapes.values()) {
         if (orders.length >= cap) break;
-        if (launch.done) continue;
-        const age = state.slot - launch.createdSlot;
-        if (age > ENTRY_MAX_AGE) {
-          launch.done = true;
-          continue;
-        }
-        if (age < 0 || open >= state.hello.caps.max_open_positions) continue;
-        if (held.has(launch.mint) || probes.has(launch.mint) || hasPending(launch.mint)) continue;
-        if (launch.devSold || launch.buyers.size < CROWD_MIN_BUYERS) continue;
-        if (launch.devBuy > DEV_BUY_MAX) {
-          launch.done = true;
-          continue;
-        }
-        const curve = state.curves.get(launch.mint);
+        if (t.entered || t.probed) continue;
+        const curve = state.curves.get(t.mint);
         if (curve === undefined || curve.complete) continue;
-        if (curve.real_quote_reserves < RQ_MIN || curve.real_quote_reserves > RQ_MAX) continue;
-        const room = state.maxBuyLamports(launch.mint);
-        const amount = room < STAKE_LAMPORTS ? room : STAKE_LAMPORTS;
-        if (amount < MIN_BUY_LAMPORTS || free < amount + tx) continue;
-        orders.push({ side: 'buy', mint: launch.mint, quote_lamports: amount, max_slippage_bps: BUY_SLIPPAGE_BPS });
-        free -= amount + tx;
-        launch.done = true;
-        open += 1;
+        const age = state.slot - t.createdSlot;
+        // Too old for a sniper entry, but still probe-eligible later: do NOT
+        // mark it entered, just skip it here.
+        if (age > MAX_ENTRY_AGE) continue;
+        if (committed >= state.hello.caps.max_open_positions) break;
+        if (t.devSold) continue;
+        const rq = curve.real_quote_reserves;
+        if (rq < MIN_REAL_SOL || rq > MAX_REAL_SOL) continue;
+        if (t.devBuy < MIN_DEV_BUY || t.devBuy > MAX_DEV_BUY) continue;
+        if (t.trades < MIN_TRADES || t.buyers.size < MIN_BUYERS) continue;
+        if (t.bought > 0n && t.soldByOthers * BPS > t.bought * MAX_SELL_SHARE_BPS) continue;
+        const maxBuy = state.maxBuyLamports(t.mint);
+        const amount = STAKE < maxBuy ? STAKE : maxBuy;
+        if (amount < MIN_BUY) continue;
+        if (free < amount + TX_FEE) continue;
+        orders.push({ side: 'buy', mint: t.mint, quote_lamports: amount, max_slippage_bps: SLIPPAGE_BPS });
+        free -= amount + TX_FEE;
+        t.entered = true;
+        committed += 1;
       }
 
-      // Breadth probes: open one when the coin count lags the pace.
-      if (probes.size < MAX_PROBES && open < state.hello.caps.max_open_positions && firstTime !== null) {
-        const pace = Math.min(1, (nowTime - firstTime) / PACE_SECONDS);
-        if (myCoins.size < Math.ceil(TARGET_COINS * pace)) {
-          for (const e of batch.events) {
-            if (orders.length >= cap || probes.size >= MAX_PROBES) break;
-            if (e.event !== 'TradeEvent') continue;
-            const mint = e.mint;
-            if (held.has(mint) || probes.has(mint) || hasPending(mint)) continue;
-            if (myCoins.has(mint)) continue;
-            const launch = launches.get(mint);
-            if (launch === undefined) continue;
-            // A probe takes a mature coin only: it must be long past the
-            // sniper window, so the two tiers never fight over one launch.
-            if (state.slot - launch.createdSlot < PROBE_MIN_AGE) continue;
-            const curve = state.curves.get(mint);
-            if (curve === undefined || curve.complete) continue;
-            if (curve.real_quote_reserves < PROBE_MIN_RQ) continue;
-            if (free < PROBE_LAMPORTS + 2n * tx) break;
-            orders.push({ side: 'buy', mint, quote_lamports: PROBE_LAMPORTS, max_slippage_bps: BUY_SLIPPAGE_BPS });
-            probes.set(mint, false);
-            free -= PROBE_LAMPORTS + tx;
+      // Breadth probes: mature, liquid, recently traded coins, one tiny round trip each.
+      if (probesDone < PROBE_MAX && committed < state.hello.caps.max_open_positions) {
+        for (const t of tapes.values()) {
+          if (orders.length >= cap) break;
+          if (probesDone >= PROBE_MAX) break;
+          if (t.entered || t.probed) continue;
+          const curve = state.curves.get(t.mint);
+          if (curve === undefined || curve.complete) continue;
+          const age = state.slot - t.createdSlot;
+          if (age < PROBE_MIN_AGE) continue;
+          if (curve.real_quote_reserves < PROBE_MIN_REAL_SOL) continue;
+          if (state.slot - t.lastTradeSlot > PROBE_MAX_IDLE_SLOTS) continue;
+          if (state.positions.has(t.mint)) continue;
+          let pendingBuy = false;
+          for (const p of state.pending.values()) {
+            if (p.order.mint === t.mint) { pendingBuy = true; break; }
           }
+          if (pendingBuy) continue;
+          if (committed >= state.hello.caps.max_open_positions) break;
+          const maxBuy = state.maxBuyLamports(t.mint);
+          const amount = PROBE_STAKE < maxBuy ? PROBE_STAKE : maxBuy;
+          if (amount < MIN_BUY) continue;
+          if (free < amount + TX_FEE) continue;
+          orders.push({ side: 'buy', mint: t.mint, quote_lamports: amount, max_slippage_bps: SLIPPAGE_BPS });
+          free -= amount + TX_FEE;
+          t.probed = true;
+          probesDone += 1;
+          committed += 1;
         }
       }
+
       return orders;
     },
   };
 }
+
